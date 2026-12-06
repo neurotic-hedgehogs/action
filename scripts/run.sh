@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# neurotic-hedgehogs pipeline — runs entirely in the customer's runner.
+# The scape never leaves the runner; only the run bundle (findings/metadata)
+# is POSTed to the dashboard.
+set -uo pipefail
+
+APP="${NH_APP:-}"
+CONFIG="${NH_CONFIG:-hedgehogs.json}"
+SEED="${NH_SEED:-0}"
+API_URL="${NH_API_URL:-https://neurotic-hedgehogs.com}"
+WORK=.hedgehogs
+mkdir -p "$WORK" hedgehogs runs/latest
+
+# patch api_url into a working copy of the config (personas/logins preserved)
+if [ -f "$CONFIG" ]; then
+  python - "$CONFIG" "$WORK/config.json" "$API_URL" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+cfg["api_url"] = sys.argv[3]
+cfg.setdefault("upload", True)
+json.dump(cfg, open(sys.argv[2], "w"))
+PY
+  CONFIG="$WORK/config.json"
+fi
+
+# --- resolve app path (auto-detect; optional — only the fallback build needs it) ---
+if [ -z "$APP" ]; then
+  for cand in app/main.py app.py main.py src/main.py; do
+    [ -f "$cand" ] && APP="$cand" && break
+  done
+fi
+
+# --- acquire the scape ---------------------------------------------------------------
+# Headline path: record a scape from the customer's EXISTING tests (no extra boot, no
+# writes beyond what their tests already do). Fallback: a read-only in-process build.
+SCAPE="$WORK/scape.json"
+rm -f "$SCAPE"
+
+TEST_CMD="${NH_TEST_COMMAND:-}"
+if [ -z "$TEST_CMD" ] && { [ -f conftest.py ] || [ -d tests ] || ls test_*.py >/dev/null 2>&1; }; then
+  TEST_CMD="pytest -q"   # auto-detected a pytest suite
+fi
+
+if [ -n "$TEST_CMD" ]; then
+  echo "🦔 recording a scape from your tests: $TEST_CMD"
+  # the engine's pytest plugin records every TestClient request when NH_SCAPE_RECORD=1
+  NH_SCAPE_RECORD=1 NH_SCAPE_OUT="$SCAPE" NH_SCAPE_CONFIG="$CONFIG" $TEST_CMD || true
+fi
+
+if [ ! -s "$SCAPE" ]; then
+  # fallback: build in-process over ASGI. Honors allow_writes in hedgehogs.json
+  # (default false = read-only, zero DB writes).
+  if [ -z "$APP" ] || [ ! -f "$APP" ]; then
+    echo "🦔 no recorded scape and no FastAPI app found — add pytest tests, set 'test_command', or set 'app'." >&2
+    exit 0   # never fail the customer's build
+  fi
+  echo "🦔 building a scape in-process (app=$APP)"
+  nh scape build --app "$APP" --config "$CONFIG" --out "$SCAPE" || exit 0
+fi
+
+# --- fresh evolution on this PR's scape (uploads the run) ---
+nh evolve --config "$CONFIG" --scape "$SCAPE" \
+    --pack "$WORK/pack-pr.json" --seed "$SEED" --out runs/latest || true
+
+# --- replay the previous pack on this PR's scape (uploads verdicts) ---
+PREV=hedgehogs/pack.json
+[ -f "$PREV" ] || PREV="$WORK/pack-pr.json"
+nh run --config "$CONFIG" --scape "$SCAPE" --pack "$PREV" --out runs/replay || true
+
+# --- compose the PR comment ---
+python - "$WORK" runs/latest runs/replay > "$WORK/PR_COMMENT.md" <<'PY'
+import json, sys, collections
+from pathlib import Path
+work, ev_out, rp_out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+def metrics(p):
+    f = p / "metrics.json"
+    return json.load(open(f)) if f.exists() else {}
+ev, rp = metrics(ev_out), metrics(rp_out)
+findings = [json.loads(l) for l in open(ev_out / "findings.jsonl")] if (ev_out / "findings.jsonl").exists() else []
+verdicts = rp.get("verdicts", [])
+tally = collections.Counter(v["verdict"] for v in verdicts)
+by_class = collections.Counter(f["cls"] for f in findings if f.get("verified"))
+lines = ["### 🦔 neurotic-hedgehogs",
+         "",
+         f"**Pack replay on this PR's scape:** {tally.get('confirmed',0)} confirmed · "
+         f"{tally.get('changed',0)} changed · {tally.get('stale',0)} stale",
+         f"**Fresh evolution:** {len([f for f in findings if f.get('verified')])} verified findings (simulated tier)",
+         ""]
+if by_class:
+    lines += ["| class | count |", "|---|---|"] + [f"| {c} | {n} |" for c, n in by_class.most_common(8)] + [""]
+lines += ["⚠️ Findings are **simulated (scape)** — the app was distilled in this runner; nothing was sent to our servers except these findings.",
+          "Dashboard: see run link in the workflow summary."]
+print("\n".join(lines))
+PY
+
+if [ -n "${HEDGEHOGS_PROJECT_KEY:-}" ]; then
+  echo "🦔 done — scape stayed local; findings uploaded to the dashboard."
+else
+  echo "🦔 done — scape stayed local; no project key set, so nothing was uploaded."
+fi

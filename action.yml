@@ -1,0 +1,99 @@
+name: "neurotic-hedgehogs"
+description: "Build a scape of your FastAPI app, evolve regression probes + replay the pack, and report findings on the PR. Scape never leaves your runner; only findings are uploaded."
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  app:
+    description: "Path to the FastAPI app module (e.g. app/main.py). Auto-detected if omitted."
+    required: false
+    default: ""
+  config:
+    description: "Path to hedgehogs.json (app + personas)."
+    required: false
+    default: "hedgehogs.json"
+  test_command:
+    description: "Command that runs your tests (e.g. 'pytest -q'). If your tests use FastAPI's TestClient, the scape is recorded from them — no extra boot, no DB writes beyond your tests. Auto-detected when a pytest suite is present; leave empty to fall back to an in-process read-only build."
+    required: false
+    default: ""
+  project_key:
+    description: "Write-only project key (secret HEDGEHOGS_PROJECT_KEY). Skipped on fork PRs."
+    required: true
+  api_url:
+    description: "Dashboard API base URL."
+    required: false
+    default: "https://neurotic-hedgehogs.com"
+  comment:
+    description: "Post the 🦔 summary comment on the PR (needs pull-requests: write)."
+    required: false
+    default: "true"
+  seed:
+    description: "Evolution seed."
+    required: false
+    default: "0"
+
+outputs:
+  run_id:
+    description: "Dashboard run id of the fresh evolution run."
+    value: ${{ steps.pipeline.outputs.run_id }}
+  dashboard_url:
+    description: "Dashboard URL for the run."
+    value: ${{ steps.pipeline.outputs.dashboard_url }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Skip fork PRs (no secrets leave the repo)
+      if: github.event.pull_request.head.repo.full_name != github.repository
+      shell: bash
+      run: echo "🦔 fork PR — skipping (no secrets to untrusted code)"; echo "skip=true" >> "$GITHUB_OUTPUT"
+      id: guard
+
+    - name: Set up Python
+      if: steps.guard.outputs.skip != 'true'
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Install neurotic-hedgehogs (bundled wheel)
+      if: steps.guard.outputs.skip != 'true'
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip
+        # The customer's own deps (so their app imports + their tests run), if declared.
+        [ -f requirements.txt ] && pip install -r requirements.txt || true
+        # Engine runtime deps + the app framework + pytest (for the record-from-tests path),
+        # resolved from PyPI. Must come BEFORE the sealed wheel: the wheel is installed
+        # --no-index so pip cannot resolve these for it.
+        pip install "httpx>=0.27" "numpy>=1.26" "pydantic>=2.5" "typer>=0.12" fastapi uvicorn pytest
+        # The sealed engine wheel (native Cython .so modules — no Python source ships).
+        # --no-deps because deps are already present above; --no-index so only dist/ is used.
+        # NOTE: the wheel is a native build for Linux + CPython 3.11, so this runs on
+        # ubuntu-latest with the 3.11 pinned above. Don't change the OS/Python without
+        # rebuilding the wheel for that target (release.yml).
+        pip install --no-index --no-deps --find-links "${{ github.action_path }}/dist" neurotic-hedgehogs
+
+    - name: Run hedgehogs pipeline
+      if: steps.guard.outputs.skip != 'true'
+      id: pipeline
+      shell: bash
+      env:
+        HEDGEHOGS_PROJECT_KEY: ${{ inputs.project_key }}
+        NH_API_URL: ${{ inputs.api_url }}
+        NH_APP: ${{ inputs.app }}
+        NH_CONFIG: ${{ inputs.config }}
+        NH_TEST_COMMAND: ${{ inputs.test_command }}
+        NH_SEED: ${{ inputs.seed }}
+      run: bash "${{ github.action_path }}/scripts/run.sh"
+
+    - name: Comment on PR
+      if: steps.guard.outputs.skip != 'true' && inputs.comment == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        if [ -f .hedgehogs/PR_COMMENT.md ]; then
+          gh pr comment "$PR_NUMBER" --body-file .hedgehogs/PR_COMMENT.md || true
+        fi

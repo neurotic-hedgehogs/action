@@ -1,0 +1,59 @@
+name: build sealed engine wheel
+
+# The shipped wheel is a native Cython build tied to the runner's OS + Python.
+# Build it on Linux + cp311 (matching ubuntu-latest) and commit it into dist/.
+# Build on ubuntu-22.04 (glibc 2.35) so the .so also runs on ubuntu-24.04.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write        # to commit the built wheel back
+    steps:
+      - name: Checkout action repo
+        uses: actions/checkout@v4
+        with:
+          path: action
+
+      - name: Checkout private engine repo
+        uses: actions/checkout@v4
+        with:
+          # same owner as this action repo, repo name `neurotic-hedgehogs` (the private engine)
+          repository: ${{ github.repository_owner }}/neurotic-hedgehogs
+          token: ${{ secrets.ENGINE_REPO_TOKEN }}             # PAT/deploy key with read access
+          path: neurotic-hedgehogs
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build the sealed wheel (native .so, no source)
+        run: bash action/scripts/build-wheel.sh
+
+      - name: Verify no source leaked into the wheel
+        run: |
+          W=$(ls action/dist/*.whl)
+          python - "$W" <<'PY'
+          import sys, zipfile
+          z = zipfile.ZipFile(sys.argv[1])
+          leaks = [f for f in z.namelist()
+                   if f.endswith(".py") or (f.endswith(".pyc") and not f.endswith("record.pyc"))]
+          assert not leaks, f"source leaked: {leaks}"
+          so = sum(f.endswith(".so") for f in z.namelist())
+          assert so >= 18, f"expected compiled modules, got {so} .so"
+          print("sealed OK:", sys.argv[1].split('/')[-1], so, "native modules")
+          PY
+
+      - name: Commit the wheel into the action repo
+        run: |
+          cd action
+          git config user.name "nh-release-bot"
+          git config user.email "release@neurotic-hedgehogs.com"
+          git add -f dist/*.whl
+          git commit -m "release: sealed engine wheel (linux cp311) [skip ci]" || echo "no change"
+          git push
