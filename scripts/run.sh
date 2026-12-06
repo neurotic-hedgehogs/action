@@ -4,12 +4,22 @@
 # is POSTed to the dashboard.
 set -uo pipefail
 
+# Defense-in-depth: never run under pull_request_target (fork code + base secrets).
+if [ "${GITHUB_EVENT_NAME:-}" = "pull_request_target" ]; then
+  echo "🦔 refusing to run on pull_request_target (would expose the project key to fork code). Use pull_request." >&2
+  exit 1
+fi
+
 APP="${NH_APP:-}"
 CONFIG="${NH_CONFIG:-hedgehogs.json}"
 SEED="${NH_SEED:-0}"
 API_URL="${NH_API_URL:-https://neurotic-hedgehogs.com}"
 WORK=.hedgehogs
 mkdir -p "$WORK" hedgehogs runs/latest
+
+# Bound every heavy step so a pathological app/test can't hang CI (coreutils `timeout`,
+# present on GitHub runners; a no-op locally if unavailable).
+if command -v timeout >/dev/null 2>&1; then TO="timeout ${NH_TIMEOUT:-900}"; else TO=""; fi
 
 # patch api_url into a working copy of the config (personas/logins preserved)
 if [ -f "$CONFIG" ]; then
@@ -44,7 +54,7 @@ fi
 if [ -n "$TEST_CMD" ]; then
   echo "🦔 recording a scape from your tests: $TEST_CMD"
   # the engine's pytest plugin records every TestClient request when NH_SCAPE_RECORD=1
-  NH_SCAPE_RECORD=1 NH_SCAPE_OUT="$SCAPE" NH_SCAPE_CONFIG="$CONFIG" $TEST_CMD || true
+  NH_SCAPE_RECORD=1 NH_SCAPE_OUT="$SCAPE" NH_SCAPE_CONFIG="$CONFIG" $TO $TEST_CMD || true
 fi
 
 if [ ! -s "$SCAPE" ]; then
@@ -55,11 +65,11 @@ if [ ! -s "$SCAPE" ]; then
     exit 0   # never fail the customer's build
   fi
   echo "🦔 building a scape in-process (app=$APP)"
-  nh scape build --app "$APP" --config "$CONFIG" --out "$SCAPE" || exit 0
+  $TO nh scape build --app "$APP" --config "$CONFIG" --out "$SCAPE" || exit 0
 fi
 
 # --- fresh evolution on this PR's scape (uploads the run) ---
-nh evolve --config "$CONFIG" --scape "$SCAPE" \
+$TO nh evolve --config "$CONFIG" --scape "$SCAPE" \
     --pack "$WORK/pack-pr.json" --seed "$SEED" --out runs/latest 2>&1 | tee "$WORK/evolve.log" || true
 
 # capture the dashboard run URL the upload printed → action outputs + the PR comment
@@ -73,7 +83,7 @@ fi
 # --- replay the previous pack on this PR's scape (uploads verdicts) ---
 PREV=hedgehogs/pack.json
 [ -f "$PREV" ] || PREV="$WORK/pack-pr.json"
-nh run --config "$CONFIG" --scape "$SCAPE" --pack "$PREV" --out runs/replay || true
+$TO nh run --config "$CONFIG" --scape "$SCAPE" --pack "$PREV" --out runs/replay || true
 
 # --- compose the PR comment ---
 python - "$WORK" runs/latest runs/replay "${DASH_URL:-}" > "$WORK/PR_COMMENT.md" <<'PY'

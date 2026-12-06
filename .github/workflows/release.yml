@@ -3,9 +3,16 @@ name: build sealed engine wheel
 # The shipped wheel is a native Cython build tied to the runner's OS + Python.
 # Build it on Linux + cp311 (matching ubuntu-latest) and commit it into dist/.
 # Build on ubuntu-22.04 (glibc 2.35) so the .so also runs on ubuntu-24.04.
+# Third-party actions are pinned by commit SHA (supply-chain); the engine is checked
+# out at a pinnable ref so a release can be tied to an exact engine commit.
 
 on:
   workflow_dispatch:
+    inputs:
+      engine_ref:
+        description: "Engine git ref to build from (branch, tag, or SHA). Pin a SHA for a reproducible release."
+        required: false
+        default: "master"
   push:
     tags: ["v*"]
 
@@ -13,22 +20,29 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     permissions:
-      contents: write        # to commit the built wheel back
+      contents: write        # commit the built wheel back
+      id-token: write        # build-provenance attestation
+      attestations: write
     steps:
       - name: Checkout action repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: action
 
       - name: Checkout private engine repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # same owner as this action repo, repo name `neurotic-hedgehogs` (the private engine)
           repository: ${{ github.repository_owner }}/neurotic-hedgehogs
-          token: ${{ secrets.ENGINE_REPO_TOKEN }}             # PAT/deploy key with read access
+          ref: ${{ github.event.inputs.engine_ref || 'master' }}
+          token: ${{ secrets.ENGINE_REPO_TOKEN }}             # token with read access to the engine
           path: neurotic-hedgehogs
 
-      - uses: actions/setup-python@v5
+      - name: Record the exact engine commit built
+        id: engine
+        run: echo "sha=$(git -C neurotic-hedgehogs rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
 
@@ -49,11 +63,16 @@ jobs:
           print("sealed OK:", sys.argv[1].split('/')[-1], so, "native modules")
           PY
 
+      - name: Attest build provenance for the wheel
+        uses: actions/attest-build-provenance@92c65d2898f1f53cfdc910b962cecff86e7f8fcc # v1
+        with:
+          subject-path: action/dist/*.whl
+
       - name: Commit the wheel into the action repo
         run: |
           cd action
           git config user.name "nh-release-bot"
           git config user.email "release@neurotic-hedgehogs.com"
           git add -f dist/*.whl
-          git commit -m "release: sealed engine wheel (linux cp311) [skip ci]" || echo "no change"
+          git commit -m "release: sealed engine wheel (linux cp311) from engine ${{ steps.engine.outputs.sha }}" || echo "no change"
           git push
