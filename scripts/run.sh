@@ -80,17 +80,28 @@ if [ -n "${GITHUB_OUTPUT:-}" ] && [ -n "$DASH_URL" ]; then
   echo "dashboard_url=$DASH_URL" >> "$GITHUB_OUTPUT"
 fi
 
+# billing notice (HTTP 402 / run declined) → tell the customer why the run is missing
+BILLING_RAW=$(grep -oE 'BILLING_NOTICE:: .*' "$WORK/evolve.log" | head -1 | sed 's/BILLING_NOTICE:: //' || true)
+BILLING_MSG=""; BILLING_URL=""
+if [ -n "$BILLING_RAW" ]; then
+  BILLING_MSG="${BILLING_RAW% :: *}"
+  BILLING_URL="${BILLING_RAW##* :: }"
+  [ "$BILLING_URL" = "$BILLING_MSG" ] && BILLING_URL=""
+fi
+
 # --- replay the previous pack on this PR's scape (uploads verdicts) ---
 PREV=hedgehogs/pack.json
 [ -f "$PREV" ] || PREV="$WORK/pack-pr.json"
 $TO nh run --config "$CONFIG" --scape "$SCAPE" --pack "$PREV" --out runs/replay || true
 
 # --- compose the PR comment ---
-python - "$WORK" runs/latest runs/replay "${DASH_URL:-}" > "$WORK/PR_COMMENT.md" <<'PY'
+python - "$WORK" runs/latest runs/replay "${DASH_URL:-}" "${BILLING_MSG:-}" "${BILLING_URL:-}" > "$WORK/PR_COMMENT.md" <<'PY'
 import json, sys, collections
 from pathlib import Path
 work, ev_out, rp_out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
 dash_url = sys.argv[4] if len(sys.argv) > 4 else ""
+billing_msg = sys.argv[5] if len(sys.argv) > 5 else ""
+billing_url = sys.argv[6] if len(sys.argv) > 6 else ""
 def metrics(p):
     f = p / "metrics.json"
     return json.load(open(f)) if f.exists() else {}
@@ -108,7 +119,15 @@ lines = ["### 🦔 neurotic-hedgehogs",
 if by_class:
     lines += ["| class | count |", "|---|---|"] + [f"| {c} | {n} |" for c, n in by_class.most_common(8)] + [""]
 lines += ["⚠️ Findings are **simulated (scape)** — the app was distilled in this runner; nothing was sent to our servers except these findings."]
-lines += [f"**Dashboard:** {dash_url}" if dash_url else "Dashboard: see the run link in the workflow summary."]
+if billing_msg:
+    notice = f"> 💳 **This run was not saved to your dashboard.** {billing_msg}"
+    if billing_url:
+        notice += f" [Manage billing →]({billing_url})"
+    lines += [notice, "", "_The check still passed — neurotic-hedgehogs never blocks your build._"]
+elif dash_url:
+    lines += [f"**Dashboard:** {dash_url}"]
+else:
+    lines += ["Dashboard: see the run link in the workflow summary."]
 print("\n".join(lines))
 PY
 
