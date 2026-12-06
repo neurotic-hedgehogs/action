@@ -60,7 +60,15 @@ fi
 
 # --- fresh evolution on this PR's scape (uploads the run) ---
 nh evolve --config "$CONFIG" --scape "$SCAPE" \
-    --pack "$WORK/pack-pr.json" --seed "$SEED" --out runs/latest || true
+    --pack "$WORK/pack-pr.json" --seed "$SEED" --out runs/latest 2>&1 | tee "$WORK/evolve.log" || true
+
+# capture the dashboard run URL the upload printed → action outputs + the PR comment
+DASH_URL=$(grep -oE 'https?://[^ ]+/dashboard/runs/[A-Za-z0-9-]+' "$WORK/evolve.log" | head -1 || true)
+RUN_ID=$(printf '%s' "$DASH_URL" | grep -oE '[A-Za-z0-9-]+$' || true)
+if [ -n "${GITHUB_OUTPUT:-}" ] && [ -n "$DASH_URL" ]; then
+  echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+  echo "dashboard_url=$DASH_URL" >> "$GITHUB_OUTPUT"
+fi
 
 # --- replay the previous pack on this PR's scape (uploads verdicts) ---
 PREV=hedgehogs/pack.json
@@ -68,10 +76,11 @@ PREV=hedgehogs/pack.json
 nh run --config "$CONFIG" --scape "$SCAPE" --pack "$PREV" --out runs/replay || true
 
 # --- compose the PR comment ---
-python - "$WORK" runs/latest runs/replay > "$WORK/PR_COMMENT.md" <<'PY'
+python - "$WORK" runs/latest runs/replay "${DASH_URL:-}" > "$WORK/PR_COMMENT.md" <<'PY'
 import json, sys, collections
 from pathlib import Path
 work, ev_out, rp_out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+dash_url = sys.argv[4] if len(sys.argv) > 4 else ""
 def metrics(p):
     f = p / "metrics.json"
     return json.load(open(f)) if f.exists() else {}
@@ -88,8 +97,8 @@ lines = ["### 🦔 neurotic-hedgehogs",
          ""]
 if by_class:
     lines += ["| class | count |", "|---|---|"] + [f"| {c} | {n} |" for c, n in by_class.most_common(8)] + [""]
-lines += ["⚠️ Findings are **simulated (scape)** — the app was distilled in this runner; nothing was sent to our servers except these findings.",
-          "Dashboard: see run link in the workflow summary."]
+lines += ["⚠️ Findings are **simulated (scape)** — the app was distilled in this runner; nothing was sent to our servers except these findings."]
+lines += [f"**Dashboard:** {dash_url}" if dash_url else "Dashboard: see the run link in the workflow summary."]
 print("\n".join(lines))
 PY
 
