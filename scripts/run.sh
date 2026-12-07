@@ -48,13 +48,23 @@ rm -f "$SCAPE"
 
 TEST_CMD="${NH_TEST_COMMAND:-}"
 if [ -z "$TEST_CMD" ] && { [ -f conftest.py ] || [ -d tests ] || ls test_*.py >/dev/null 2>&1; }; then
-  TEST_CMD="pytest -q"   # auto-detected a pytest suite
+  # `python -m pytest` (not bare `pytest`) so a packaged app (`app/` + `tests/`) imports —
+  # python -m puts the repo root on sys.path; bare pytest does not, which silently breaks
+  # `from app.main import app` and records an empty scape.
+  TEST_CMD="python -m pytest -q"   # auto-detected a pytest suite
 fi
 
 if [ -n "$TEST_CMD" ]; then
   echo "🦔 recording a scape from your tests: $TEST_CMD"
   # the engine's pytest plugin records every TestClient request when NH_SCAPE_RECORD=1
   NH_SCAPE_RECORD=1 NH_SCAPE_OUT="$SCAPE" NH_SCAPE_CONFIG="$CONFIG" $TO $TEST_CMD || true
+  # A scape with no transitions means the tests exercised no requests (e.g. a collection/
+  # import error) — discard it so we don't "succeed" with an empty scape; the build fallback
+  # below then runs instead of evolving on nothing.
+  if [ -s "$SCAPE" ] && ! python -c "import json,sys; sys.exit(0 if json.load(open('$SCAPE')).get('transitions') else 1)" 2>/dev/null; then
+    echo "🦔 recorded scape has no transitions (did the tests run? check for import/collection errors) — falling back to a build" >&2
+    rm -f "$SCAPE"
+  fi
 fi
 
 if [ ! -s "$SCAPE" ]; then
