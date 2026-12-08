@@ -7,14 +7,20 @@ name: build sealed engine wheel
 # out at a pinnable ref so a release can be tied to an exact engine commit.
 
 on:
+  # Build ONLY on explicit dispatch. The old `push: tags: ["v*"]` trigger meant moving the `v1`
+  # alias re-ran the build (a loop) and let an unvalidated wheel reach `@v1` users automatically.
+  # Now: dispatch builds + commits the wheel and (optionally) cuts an IMMUTABLE version tag; the
+  # moving `v1` alias is advanced DELIBERATELY after validation (see the final step's instructions).
   workflow_dispatch:
     inputs:
       engine_ref:
         description: "Engine git ref: a branch, a tag, or a FULL 40-char SHA. Abbreviated SHAs are NOT fetchable by checkout — use the full SHA for a reproducible release."
         required: false
         default: "master"
-  push:
-    tags: ["v*"]
+      version_tag:
+        description: "Immutable release tag to cut at the built wheel commit, e.g. v1.0.3 (leave empty to skip; advance the v1 alias manually after validation)."
+        required: false
+        default: ""
 
 jobs:
   build:
@@ -88,3 +94,16 @@ jobs:
           git add -f dist/*.whl
           git commit -m "release: sealed engine wheel (linux cp311) from engine ${{ steps.engine.outputs.sha }}" || echo "no change"
           git push
+
+      - name: Cut immutable version tag (optional) + print how to advance v1
+        run: |
+          cd action
+          TAG="${{ github.event.inputs.version_tag }}"
+          if [ -n "$TAG" ]; then
+            git tag -a "$TAG" -m "sealed engine wheel from engine ${{ steps.engine.outputs.sha }}"
+            git push origin "$TAG"
+            echo "::notice::Cut immutable release tag $TAG at the wheel commit."
+          fi
+          WHEEL_SHA=$(git rev-parse HEAD)
+          echo "::notice::Wheel committed at $WHEEL_SHA (engine ${{ steps.engine.outputs.sha }})."
+          echo "::notice::This workflow does NOT move the v1 alias. After validating ${TAG:-$WHEEL_SHA}, advance it deliberately: git tag -f v1 ${TAG:-$WHEEL_SHA} && git push origin v1 --force"

@@ -54,13 +54,21 @@ if [ -z "$TEST_CMD" ] && { [ -f conftest.py ] || [ -d tests ] || ls test_*.py >/
   TEST_CMD="python -m pytest -q"   # auto-detected a pytest suite
 fi
 
+TEST_WARN=""
 if [ -n "$TEST_CMD" ]; then
   echo "🦔 recording a scape from your tests: $TEST_CMD"
   # the engine's pytest plugin records every TestClient request when NH_SCAPE_RECORD=1
-  NH_SCAPE_RECORD=1 NH_SCAPE_OUT="$SCAPE" NH_SCAPE_CONFIG="$CONFIG" $TO $TEST_CMD || true
+  TEST_RC=0
+  NH_SCAPE_RECORD=1 NH_SCAPE_OUT="$SCAPE" NH_SCAPE_CONFIG="$CONFIG" $TO $TEST_CMD || TEST_RC=$?
+  # A failing test command means the recorded scape may be PARTIAL — surface it instead of silently
+  # treating the recording as authoritative (we still don't block the build).
+  if [ "$TEST_RC" -ne 0 ]; then
+    TEST_WARN="Your test command (\`$TEST_CMD\`) exited non-zero (code $TEST_RC) — the recorded scape may be partial, so findings could be incomplete."
+    echo "🦔 WARNING: $TEST_WARN" >&2
+  fi
   # A scape with no transitions means the tests exercised no requests (e.g. a collection/
-  # import error) — discard it so we don't "succeed" with an empty scape; the build fallback
-  # below then runs instead of evolving on nothing.
+  # import error, or the recorder isn't wired) — discard it so we don't "succeed" with an empty
+  # scape; the build fallback below then runs instead of evolving on nothing.
   if [ -s "$SCAPE" ] && ! python -c "import json,sys; sys.exit(0 if json.load(open('$SCAPE')).get('transitions') else 1)" 2>/dev/null; then
     echo "🦔 recorded scape has no transitions (did the tests run? check for import/collection errors) — falling back to a build" >&2
     rm -f "$SCAPE"
@@ -71,7 +79,17 @@ if [ ! -s "$SCAPE" ]; then
   # fallback: build in-process over ASGI. Honors allow_writes in hedgehogs.json
   # (default false = read-only, zero DB writes).
   if [ -z "$APP" ] || [ ! -f "$APP" ]; then
-    echo "🦔 no recorded scape and no FastAPI app found — add pytest tests, set 'test_command', or set 'app'." >&2
+    # No scape AND no Python app to build from. For a non-pytest stack this usually means the
+    # recorder isn't wired — don't just exit 0 with a buried stderr line (a silent green check
+    # that found nothing); write a visible PR comment so the customer knows the run was empty.
+    if [ -n "$TEST_CMD" ]; then
+      MSG="Your tests ran (\`$TEST_CMD\`) but **recorded no requests** — is the NH recorder wired into your test suite? See your stack's integration README. ${TEST_WARN}"
+    else
+      MSG="No scape was produced — add pytest tests, set \`test_command\`, or set \`app\` in your config."
+    fi
+    echo "🦔 $MSG" >&2
+    { echo "### 🦔 neurotic-hedgehogs"; echo; echo "⚠️ $MSG"; echo;
+      echo "_The check still passed — neurotic-hedgehogs never blocks your build._"; } > "$WORK/PR_COMMENT.md"
     exit 0   # never fail the customer's build
   fi
   echo "🦔 building a scape in-process (app=$APP)"
