@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       engine_ref:
-        description: "Engine git ref to build from (branch, tag, or SHA). Pin a SHA for a reproducible release."
+        description: "Engine git ref: a branch, a tag, or a FULL 40-char SHA. Abbreviated SHAs are NOT fetchable by checkout — use the full SHA for a reproducible release."
         required: false
         default: "master"
   push:
@@ -28,6 +28,18 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: action
+
+      - name: Validate engine_ref (reject abbreviated SHAs)
+        run: |
+          REF="${{ github.event.inputs.engine_ref }}"
+          # empty = tag-push / default → resolves to master, fine. A 7–39-char hex string is an
+          # ABBREVIATED SHA, which actions/checkout cannot fetch (it failed silently in a prior
+          # release); require the full 40-char SHA, a branch, or a tag instead.
+          if [ -n "$REF" ] && printf '%s' "$REF" | grep -Eq '^[0-9a-fA-F]{7,39}$'; then
+            echo "::error::engine_ref '$REF' looks like an abbreviated commit SHA — checkout cannot fetch it. Use the full 40-char SHA, a branch, or a tag."
+            exit 1
+          fi
+          echo "engine_ref ok: '${REF:-master (default)}'"
 
       - name: Checkout private engine repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
