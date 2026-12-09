@@ -100,6 +100,22 @@ fi
 $TO nh evolve --config "$CONFIG" --scape "$SCAPE" \
     --pack "$WORK/pack-pr.json" --seed "$SEED" --out runs/latest 2>&1 | tee "$WORK/evolve.log" || true
 
+# --- surface-3: merge flagship access-control findings from the record-path live sweep ---
+# The stateless scape can't represent create-then-cross-access, so record.finalize() runs an
+# in-process live sweep (Tier 2: needs personas + allow_writes) and drops a sidecar next to the
+# scape. Merge its verified BOLA/IDOR/BFLA findings into the PR comment + local findings; emit a
+# visible note either way (never a silent gap). NB: these are merged post-evolve, so they appear
+# in the PR comment and local findings.jsonl; dashboard upload of them is a follow-up.
+FLAGSHIP_NOTE=""
+FLAG_SIDE="$SCAPE.flagship.jsonl"; FLAG_NOTE="$SCAPE.flagship.note"
+if [ -s "$FLAG_SIDE" ]; then
+  cat "$FLAG_SIDE" >> runs/latest/findings.jsonl 2>/dev/null || true
+  NFLAG=$(grep -c . "$FLAG_SIDE" 2>/dev/null || echo 0)
+  FLAGSHIP_NOTE="🔒 **Live access-control sweep:** ${NFLAG} verified BOLA/IDOR/BFLA finding(s) the stateless scape can't reach."
+elif [ -f "$FLAG_NOTE" ]; then
+  FLAGSHIP_NOTE="🔒 **Access-control (BOLA/IDOR/BFLA):** $(cat "$FLAG_NOTE")"
+fi
+
 # capture the dashboard run URL the upload printed → action outputs + the PR comment
 DASH_URL=$(grep -oE 'https?://[^ ]+/dashboard/runs/[A-Za-z0-9-]+' "$WORK/evolve.log" | head -1 || true)
 RUN_ID=$(printf '%s' "$DASH_URL" | grep -oE '[A-Za-z0-9-]+$' || true)
@@ -123,13 +139,14 @@ PREV=hedgehogs/pack.json
 $TO nh run --config "$CONFIG" --scape "$SCAPE" --pack "$PREV" --out runs/replay || true
 
 # --- compose the PR comment ---
-python - "$WORK" runs/latest runs/replay "${DASH_URL:-}" "${BILLING_MSG:-}" "${BILLING_URL:-}" > "$WORK/PR_COMMENT.md" <<'PY'
+python - "$WORK" runs/latest runs/replay "${DASH_URL:-}" "${BILLING_MSG:-}" "${BILLING_URL:-}" "${FLAGSHIP_NOTE:-}" > "$WORK/PR_COMMENT.md" <<'PY'
 import json, sys, collections
 from pathlib import Path
 work, ev_out, rp_out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
 dash_url = sys.argv[4] if len(sys.argv) > 4 else ""
 billing_msg = sys.argv[5] if len(sys.argv) > 5 else ""
 billing_url = sys.argv[6] if len(sys.argv) > 6 else ""
+flagship_note = sys.argv[7] if len(sys.argv) > 7 else ""
 def metrics(p):
     f = p / "metrics.json"
     return json.load(open(f)) if f.exists() else {}
@@ -146,6 +163,8 @@ lines = ["### 🦔 neurotic-hedgehogs",
          ""]
 if by_class:
     lines += ["| class | count |", "|---|---|"] + [f"| {c} | {n} |" for c, n in by_class.most_common(8)] + [""]
+if flagship_note:
+    lines += [flagship_note, ""]
 lines += ["⚠️ Findings are **simulated (scape)** — the app was distilled in this runner; nothing was sent to our servers except these findings."]
 if billing_msg:
     notice = f"> 💳 **This run was not saved to your dashboard.** {billing_msg}"
