@@ -100,21 +100,14 @@ fi
 $TO nh evolve --config "$CONFIG" --scape "$SCAPE" \
     --pack "$WORK/pack-pr.json" --seed "$SEED" --out runs/latest 2>&1 | tee "$WORK/evolve.log" || true
 
-# --- surface-3: merge flagship access-control findings from the record-path live sweep ---
-# The stateless scape can't represent create-then-cross-access, so record.finalize() runs an
-# in-process live sweep (Tier 2: needs personas + allow_writes) and drops a sidecar next to the
-# scape. Merge its verified BOLA/IDOR/BFLA findings into the PR comment + local findings; emit a
-# visible note either way (never a silent gap). NB: these are merged post-evolve, so they appear
-# in the PR comment and local findings.jsonl; dashboard upload of them is a follow-up.
+# --- surface-3: visible note for the record-path flagship access-control sweep ---
+# record.finalize() runs an in-process live sweep (Tier 2: needs personas + allow_writes) for the
+# BOLA/IDOR/BFLA classes the stateless scape can't reach, and `nh evolve` folds its sidecar into
+# the findings bundle + dashboard upload. Here we only surface the human-readable note (count or
+# skip reason) so there is never a silent gap — the data merge is owned by evolve (no double-count).
 FLAGSHIP_NOTE=""
-FLAG_SIDE="$SCAPE.flagship.jsonl"; FLAG_NOTE="$SCAPE.flagship.note"
-if [ -s "$FLAG_SIDE" ]; then
-  cat "$FLAG_SIDE" >> runs/latest/findings.jsonl 2>/dev/null || true
-  NFLAG=$(grep -c . "$FLAG_SIDE" 2>/dev/null || echo 0)
-  FLAGSHIP_NOTE="🔒 **Live access-control sweep:** ${NFLAG} verified BOLA/IDOR/BFLA finding(s) the stateless scape can't reach."
-elif [ -f "$FLAG_NOTE" ]; then
-  FLAGSHIP_NOTE="🔒 **Access-control (BOLA/IDOR/BFLA):** $(cat "$FLAG_NOTE")"
-fi
+FLAG_NOTE="$SCAPE.flagship.note"
+[ -f "$FLAG_NOTE" ] && FLAGSHIP_NOTE="🔒 **Access-control (BOLA/IDOR/BFLA):** $(cat "$FLAG_NOTE")"
 
 # capture the dashboard run URL the upload printed → action outputs + the PR comment
 DASH_URL=$(grep -oE 'https?://[^ ]+/dashboard/runs/[A-Za-z0-9-]+' "$WORK/evolve.log" | head -1 || true)
