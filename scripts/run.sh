@@ -100,6 +100,15 @@ fi
 $TO nh evolve --config "$CONFIG" --scape "$SCAPE" \
     --pack "$WORK/pack-pr.json" --seed "$SEED" --out runs/latest 2>&1 | tee "$WORK/evolve.log" || true
 
+# --- surface-3: visible note for the record-path flagship access-control sweep ---
+# record.finalize() runs an in-process live sweep (Tier 2: needs personas + allow_writes) for the
+# BOLA/IDOR/BFLA classes the stateless scape can't reach, and `nh evolve` folds its sidecar into
+# the findings bundle + dashboard upload. Here we only surface the human-readable note (count or
+# skip reason) so there is never a silent gap — the data merge is owned by evolve (no double-count).
+FLAGSHIP_NOTE=""
+FLAG_NOTE="$SCAPE.flagship.note"
+[ -f "$FLAG_NOTE" ] && FLAGSHIP_NOTE="🔒 **Access-control (BOLA/IDOR/BFLA):** $(cat "$FLAG_NOTE")"
+
 # capture the dashboard run URL the upload printed → action outputs + the PR comment
 DASH_URL=$(grep -oE 'https?://[^ ]+/dashboard/runs/[A-Za-z0-9-]+' "$WORK/evolve.log" | head -1 || true)
 RUN_ID=$(printf '%s' "$DASH_URL" | grep -oE '[A-Za-z0-9-]+$' || true)
@@ -123,13 +132,14 @@ PREV=hedgehogs/pack.json
 $TO nh run --config "$CONFIG" --scape "$SCAPE" --pack "$PREV" --out runs/replay || true
 
 # --- compose the PR comment ---
-python - "$WORK" runs/latest runs/replay "${DASH_URL:-}" "${BILLING_MSG:-}" "${BILLING_URL:-}" > "$WORK/PR_COMMENT.md" <<'PY'
+python - "$WORK" runs/latest runs/replay "${DASH_URL:-}" "${BILLING_MSG:-}" "${BILLING_URL:-}" "${FLAGSHIP_NOTE:-}" > "$WORK/PR_COMMENT.md" <<'PY'
 import json, sys, collections
 from pathlib import Path
 work, ev_out, rp_out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
 dash_url = sys.argv[4] if len(sys.argv) > 4 else ""
 billing_msg = sys.argv[5] if len(sys.argv) > 5 else ""
 billing_url = sys.argv[6] if len(sys.argv) > 6 else ""
+flagship_note = sys.argv[7] if len(sys.argv) > 7 else ""
 def metrics(p):
     f = p / "metrics.json"
     return json.load(open(f)) if f.exists() else {}
@@ -146,6 +156,8 @@ lines = ["### 🦔 neurotic-hedgehogs",
          ""]
 if by_class:
     lines += ["| class | count |", "|---|---|"] + [f"| {c} | {n} |" for c, n in by_class.most_common(8)] + [""]
+if flagship_note:
+    lines += [flagship_note, ""]
 lines += ["⚠️ Findings are **simulated (scape)** — the app was distilled in this runner; nothing was sent to our servers except these findings."]
 if billing_msg:
     notice = f"> 💳 **This run was not saved to your dashboard.** {billing_msg}"
